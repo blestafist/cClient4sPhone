@@ -16,8 +16,11 @@ object AnswerFilter {
 
     /**
      * Strict ownership filter:
-     * - If item specifies `group`, it MUST match configured `groupSlug` (e.g. "v1").
+     * - Rejects non-null blank `group` or `user` values.
+     * - If item specifies `group`, it MUST match configured `expectedGroupSlug` (e.g. "v1").
      * - If `expectedUserSlug` is non-null AND item specifies `user`, it MUST match `expectedUserSlug` (e.g. "u1").
+     * - If `expectedUserSlug` is null (single-user mode) AND item specifies a `user`, it is rejected
+     *   to prevent leaking another user's items on misconfigured/single-user endpoints.
      */
     fun matchesConfiguredOwner(
         item: AnswerItem,
@@ -25,15 +28,16 @@ object AnswerFilter {
         expectedUserSlug: String?
     ): Boolean {
         val targetGroup = normalizeGroup(expectedGroupSlug) ?: return false
-        val itemGroup = normalizeGroup(item.group)
-        if (itemGroup != null && itemGroup != targetGroup) {
-            return false
+
+        if (item.group != null) {
+            val itemGroup = normalizeGroup(item.group) ?: return false
+            if (itemGroup != targetGroup) return false
         }
 
         val targetUser = normalizeUser(expectedUserSlug)
-        val itemUser = normalizeUser(item.user)
-        if (targetUser != null && itemUser != null && itemUser != targetUser) {
-            return false
+        if (item.user != null) {
+            val itemUser = normalizeUser(item.user) ?: return false
+            if (targetUser == null || itemUser != targetUser) return false
         }
 
         return true

@@ -16,15 +16,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -85,6 +86,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import eu.pestit.answers.controller.AnswersController
 import eu.pestit.answers.controller.ClientUiState
 import eu.pestit.answers.controller.PlaybackStatus
@@ -210,7 +213,11 @@ private fun HeaderSection(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(
+                        WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                    )
+                )
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -558,7 +565,11 @@ private fun PlayerControlBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(
+                        WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal
+                    )
+                )
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -669,9 +680,13 @@ private fun PlayerControlBar(
             ) {
                 TextButton(
                     onClick = onPlayAll,
-                    enabled = uiState.answers.isNotEmpty()
+                    enabled = uiState.answers.isNotEmpty(),
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = EmeraldAccent,
+                        disabledContentColor = TextSecondary
+                    )
                 ) {
-                    Text("Play All (${uiState.answers.size})", color = EmeraldAccent)
+                    Text("Play All (${uiState.answers.size})")
                 }
 
                 Row(
@@ -720,16 +735,19 @@ private fun SettingsSheetContent(
         mutableStateOf(uiState.settings.baseUrl)
     }
 
-    val isBatteryUnrestricted = remember(context) {
-        isIgnoringBatteryOptimizations(context)
+    var isBatteryUnrestricted by remember(context) {
+        mutableStateOf(isIgnoringBatteryOptimizations(context))
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        isBatteryUnrestricted = isIgnoringBatteryOptimizations(context)
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 8.dp)
-            .navigationBarsPadding(),
+            .padding(horizontal = 18.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("Configuration", style = MaterialTheme.typography.titleLarge)
@@ -841,7 +859,7 @@ private fun SettingsSheetContent(
                     onClick = { controller.updateTtsLanguageTag("") },
                     label = { Text("System Default") }
                 )
-                uiState.availableLanguages.take(12).forEach { lang ->
+                uiState.availableLanguages.forEach { lang ->
                     FilterChip(
                         selected = uiState.settings.ttsLanguageTag == lang.tag,
                         onClick = { controller.updateTtsLanguageTag(lang.tag) },
@@ -979,6 +997,8 @@ private fun openBatteryOptimizationSettings(context: Context) {
     runCatching {
         context.startActivity(intent)
     }.onFailure {
-        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
     }
 }

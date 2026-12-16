@@ -3,7 +3,6 @@ package eu.pestit.answers.audio
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
  * Pure-Kotlin pitch-preserving speech time-stretcher (Sonic / PSOLA-style overlap-add).
@@ -15,6 +14,7 @@ object SonicTimeStretcher {
     private const val MIN_PITCH_HZ = 65
     private const val MAX_PITCH_HZ = 400
     private const val AMDF_FREQ = 4000
+    private const val SILENCE_THRESHOLD = 40
 
     fun timeStretch(
         inputSamples: ShortArray,
@@ -38,10 +38,11 @@ object SonicTimeStretcher {
             return inputSamples.copyOf()
         }
 
-        val downsampled = ShortArray(totalFrames)
-        val out = ShortArray(((totalFrames / clampedSpeed) * numChannels).toInt() + maxPeriod * 4 * numChannels)
+        val downsampled = ShortArray(maxPeriod * 2)
+        var out = ShortArray(((totalFrames / clampedSpeed) * numChannels).toInt() + maxPeriod * 4 * numChannels)
         var outFrames = 0
         var posFrames = 0
+        var fractionalCopyRemainder = 0.0
 
         while (posFrames + maxPeriod * 2 <= totalFrames) {
             val period = findPitchPeriod(
@@ -56,18 +57,29 @@ object SonicTimeStretcher {
 
             if (clampedSpeed < 1.0f) {
                 val repeats = if (clampedSpeed < 0.5f) 2 else 1
-                val numerator = (repeats + 1) * clampedSpeed - 1.0f
-                val newSamples = max(
-                    0,
-                    ((period * numerator) / (1.0f - clampedSpeed)).roundToInt()
-                )
+                val exactCopyFrames = (period * ((repeats + 1) * clampedSpeed - 1.0)) / (1.0 - clampedSpeed) +
+                    fractionalCopyRemainder
+                val newSamples = max(0, exactCopyFrames.toInt())
+                fractionalCopyRemainder = exactCopyFrames - newSamples
+
                 val requiredTail = posFrames + period * 2 + newSamples
                 if (requiredTail > totalFrames) {
                     break
                 }
 
-                // Write one base period so output starts cleanly before overlap-adds
-                // Wait: overlapAdd(period, in[pos+period], in[pos]) blends end of period 1 -> period 0
+                // 1. Copy base pitch period first so output starts and continues seamlessly
+                val neededFrames = outFrames + (repeats + 1) * period + newSamples
+                out = ensureCapacity(out, neededFrames * numChannels)
+                System.arraycopy(
+                    inputSamples,
+                    posFrames * numChannels,
+                    out,
+                    outFrames * numChannels,
+                    period * numChannels
+                )
+                outFrames += period
+
+                // 2. Overlap-add inserted pitch period(s): rampDown = [pos+period], rampUp = [pos]
                 repeat(repeats) {
                     overlapAdd(
                         numFrames = period,
@@ -82,26 +94,31 @@ object SonicTimeStretcher {
                     outFrames += period
                 }
 
-                val copyFrames = period + newSamples
-                System.arraycopy(
-                    inputSamples,
-                    posFrames * numChannels,
-                    out,
-                    outFrames * numChannels,
-                    copyFrames * numChannels
-                )
-                outFrames += copyFrames
-                posFrames += copyFrames
+                // 3. Copy untouched tail frames from posFrames + period
+                if (newSamples > 0) {
+                    System.arraycopy(
+                        inputSamples,
+                        (posFrames + period) * numChannels,
+                        out,
+                        outFrames * numChannels,
+                        newSamples * numChannels
+                    )
+                    outFrames += newSamples
+                }
+                posFrames += period + newSamples
             } else {
-                // Speed > 1.0f: skip pitch period(s)
-                val newSamples = max(
-                    0,
-                    ((period * (2.0f - clampedSpeed)) / (clampedSpeed - 1.0f)).roundToInt()
-                )
+                val exactCopyFrames = (period * (2.0 - clampedSpeed)) / (clampedSpeed - 1.0) +
+                    fractionalCopyRemainder
+                val newSamples = max(0, exactCopyFrames.toInt())
+                fractionalCopyRemainder = exactCopyFrames - newSamples
+
                 val requiredTail = posFrames + period * 2 + newSamples
                 if (requiredTail > totalFrames) {
                     break
                 }
+
+                val neededFrames = outFrames + period + newSamples
+                out = ensureCapacity(out, neededFrames * numChannels)
 
                 overlapAdd(
                     numFrames = period,
@@ -129,23 +146,29 @@ object SonicTimeStretcher {
             }
         }
 
-        // Copy remaining tail frames untouched
         val remainingFrames = totalFrames - posFrames
         if (remainingFrames > 0) {
-            val neededSize = (outFrames + remainingFrames) * numChannels
-            val finalOut = if (neededSize > out.size) out.copyOf(neededSize) else out
+            out = ensureCapacity(out, (outFrames + remainingFrames) * numChannels)
             System.arraycopy(
                 inputSamples,
                 posFrames * numChannels,
-                finalOut,
+                out,
                 outFrames * numChannels,
                 remainingFrames * numChannels
             )
             outFrames += remainingFrames
-            return finalOut.copyOf(outFrames * numChannels)
         }
 
         return out.copyOf(outFrames * numChannels)
+    }
+
+    private fun ensureCapacity(buffer: ShortArray, requiredShorts: Int): ShortArray {
+        if (requiredShorts <= buffer.size) return buffer
+        var newSize = buffer.size.coerceAtLeast(1024)
+        while (newSize < requiredShorts) {
+            newSize *= 2
+        }
+        return buffer.copyOf(newSize)
     }
 
     private fun findPitchPeriod(
@@ -157,13 +180,27 @@ object SonicTimeStretcher {
         maxPeriod: Int,
         downsampled: ShortArray
     ): Int {
+        // Fast check for silence in this window so silent pauses don't buzz at minPeriod
+        val span = maxPeriod * 2
+        var peak = 0
+        val step = max(1, numChannels)
+        var idx = frameOffset * numChannels
+        val endIdx = (frameOffset + span) * numChannels
+        while (idx < endIdx) {
+            val s = abs(samples[idx].toInt())
+            if (s > peak) peak = s
+            idx += step
+        }
+        if (peak < SILENCE_THRESHOLD) {
+            return (minPeriod + maxPeriod) / 2
+        }
+
         val skip = if (sampleRate > AMDF_FREQ) sampleRate / AMDF_FREQ else 1
 
         if (numChannels == 1 && skip == 1) {
             return findPitchPeriodInRange(samples, frameOffset, minPeriod, maxPeriod)
         }
 
-        val span = maxPeriod * 2
         val downLen = span / skip
         for (i in 0 until downLen) {
             var sum = 0
@@ -189,7 +226,6 @@ object SonicTimeStretcher {
         val refineMin = max(minPeriod, approx - skip * 4)
         val refineMax = min(maxPeriod, approx + skip * 4)
 
-        // Refine on mono-collapsed full-rate window
         for (i in 0 until span) {
             var sum = 0
             val base = (frameOffset + i) * numChannels
@@ -219,7 +255,6 @@ object SonicTimeStretcher {
                 val s2 = samples[frameOffset + period + i].toInt()
                 diff += abs(s1 - s2)
             }
-            // Normalized AMDF comparison: diff / period vs bestDiff / bestPeriod
             if (diff.toLong() * bestPeriod < minDiff.toLong() * period) {
                 minDiff = diff
                 bestPeriod = period
@@ -230,7 +265,14 @@ object SonicTimeStretcher {
             }
         }
 
-        // Guard against unvoiced / flat noise preferring huge or tiny extremes
+        // Unvoiced/noise check: if the best period isn't noticeably more periodic than the worst,
+        // avoid metallic minPeriod buzzing by using a mid-range unvoiced window.
+        val bestNorm = minDiff.toLong() * worstPeriod
+        val worstNorm = maxDiff.toLong() * bestPeriod
+        if (maxDiff == 0 || bestNorm * 3 > worstNorm * 2) {
+            return (minPeriod + maxPeriod) / 2
+        }
+
         return bestPeriod.coerceIn(minPeriod, maxPeriod)
     }
 

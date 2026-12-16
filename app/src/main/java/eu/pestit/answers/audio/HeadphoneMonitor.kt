@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,14 +19,20 @@ data class HeadphoneState(
     val preferredDevice: AudioDeviceInfo? = null
 )
 
+interface HeadphoneTracker {
+    val state: StateFlow<HeadphoneState>
+    fun start()
+    fun stop()
+}
+
 class HeadphoneMonitor(
     private val context: Context,
     private val onBecameNoisy: () -> Unit
-) {
+) : HeadphoneTracker {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     private val _state = MutableStateFlow(readCurrentHeadphoneState())
-    val state: StateFlow<HeadphoneState> = _state.asStateFlow()
+    override val state: StateFlow<HeadphoneState> = _state.asStateFlow()
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -50,20 +57,23 @@ class HeadphoneMonitor(
         }
     }
 
+    @Volatile
     private var started = false
 
-    fun start() {
+    override fun start() {
         if (started) return
         started = true
         audioManager.registerAudioDeviceCallback(deviceCallback, null)
-        context.registerReceiver(
+        ContextCompat.registerReceiver(
+            context,
             noisyReceiver,
-            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
         )
         refresh()
     }
 
-    fun stop() {
+    override fun stop() {
         if (!started) return
         started = false
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
@@ -91,10 +101,8 @@ class HeadphoneMonitor(
 
         val name = headphoneDevice.productName?.toString()?.takeIf { it.isNotBlank() }
         val transport = when (headphoneDevice.type) {
-            AudioDeviceInfo.TYPE_BLE_HEADSET,
-            AudioDeviceInfo.TYPE_BLE_SPEAKER -> "BLE Audio"
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth"
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> "BLE Audio"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth"
             AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_USB_DEVICE -> "USB-C Audio"
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -112,6 +120,7 @@ class HeadphoneMonitor(
     }
 
     companion object {
+        // Strictly private headphone/headset outputs — never treat TYPE_BLE_SPEAKER as headphones.
         private val HEADPHONE_TYPES = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
@@ -119,12 +128,11 @@ class HeadphoneMonitor(
             AudioDeviceInfo.TYPE_USB_DEVICE,
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
             AudioDeviceInfo.TYPE_BLE_HEADSET,
-            AudioDeviceInfo.TYPE_BLE_SPEAKER,
             AudioDeviceInfo.TYPE_HEARING_AID
         )
 
         private fun priorityOf(type: Int): Int = when (type) {
-            AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER -> 5
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> 5
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> 4
             AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> 3
             AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> 2

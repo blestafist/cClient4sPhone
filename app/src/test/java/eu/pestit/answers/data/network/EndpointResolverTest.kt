@@ -1,6 +1,7 @@
 package eu.pestit.answers.data.network
 
 import eu.pestit.answers.data.model.TestInfoResponse
+import eu.pestit.answers.data.settings.AppSettings
 import eu.pestit.answers.data.settings.MultiUserMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,7 +28,7 @@ class EndpointResolverTest {
     }
 
     @Test
-    fun `builds multi-user urls like v1 u1`() {
+    fun `builds multi-user urls and handles edge inputs`() {
         assertEquals(
             "https://answers.pestit.eu/v1/u1",
             EndpointResolver.answersUrl(
@@ -36,6 +37,20 @@ class EndpointResolverTest {
                 userNumber = 1,
                 isMultiUser = true
             )
+        )
+        assertEquals(
+            "http://192.168.1.10:8080/v1/u1",
+            EndpointResolver.answersUrl(
+                baseUrl = "HTTP://192.168.1.10:8080/",
+                groupNumber = 0,
+                userNumber = -2,
+                isMultiUser = true,
+                afterSeq = 0L
+            )
+        )
+        assertEquals(
+            AppSettings.DEFAULT_BASE_URL,
+            EndpointResolver.normalizeBaseUrl("   ")
         )
         assertEquals(
             "https://answers.pestit.eu/v2/u3?after_seq=12",

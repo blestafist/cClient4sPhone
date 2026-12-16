@@ -1,5 +1,6 @@
 package eu.pestit.answers.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -37,11 +39,32 @@ class AnswerPlaybackService : Service() {
     private lateinit var notificationManager: NotificationManager
     private var wakeLock: PowerManager.WakeLock? = null
 
+    private lateinit var openAppIntent: PendingIntent
+    private lateinit var toggleIntent: PendingIntent
+    private lateinit var nextIntent: PendingIntent
+    private lateinit var replayIntent: PendingIntent
+    private lateinit var stopIntent: PendingIntent
+
+    private data class NotificationKey(
+        val status: PlaybackStatus,
+        val activeId: String?,
+        val activeAnswerText: String?,
+        val errorMessage: String?,
+        val groupSlug: String,
+        val userSlug: String?,
+        val syncMessage: String,
+        val hpDevice: String?,
+        val hpTransport: String,
+        val speed: Float,
+        val testTitle: String?
+    )
+
     override fun onCreate() {
         super.onCreate()
         controller = (application as AnswersApplication).controller
         notificationManager = getSystemService(NotificationManager::class.java)
         createNotificationChannel()
+        cachePendingIntents()
         setupMediaSession()
 
         val initialNotification = buildNotification(controller.uiState.value)
@@ -56,11 +79,43 @@ class AnswerPlaybackService : Service() {
         }
 
         serviceScope.launch {
-            controller.uiState.collect { state ->
-                updateWakeLock(state)
-                updateMediaSession(state)
-                notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
-            }
+            controller.uiState
+                .distinctUntilChangedBy { state ->
+                    NotificationKey(
+                        status = state.playbackState.status,
+                        activeId = state.playbackState.activeAnswer?.id,
+                        activeAnswerText = state.playbackState.activeAnswer?.answerText,
+                        errorMessage = state.playbackState.errorMessage,
+                        groupSlug = state.resolvedGroupSlug,
+                        userSlug = state.resolvedUserSlug,
+                        syncMessage = state.syncStatus.message,
+                        hpDevice = state.headphoneState.deviceName,
+                        hpTransport = state.headphoneState.transportLabel,
+                        speed = state.settings.playbackSpeed,
+                        testTitle = state.testInfo?.title
+                    )
+                }
+                .collect { state ->
+                    updateWakeLock(state)
+                    updateMediaMetadata(state)
+                    updateMediaPlaybackState(state)
+                    notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
+                }
+        }
+
+        // Update MediaSession position sparsely when elapsedMs advances
+        serviceScope.launch {
+            controller.uiState
+                .distinctUntilChangedBy { state ->
+                    Triple(
+                        state.playbackState.status,
+                        state.playbackState.elapsedMs / 1000L,
+                        state.settings.playbackSpeed
+                    )
+                }
+                .collect { state ->
+                    updateMediaPlaybackState(state)
+                }
         }
     }
 
@@ -71,12 +126,11 @@ class AnswerPlaybackService : Service() {
             ACTION_REPLAY -> controller.replayLast()
             ACTION_STOP_SERVICE -> {
                 controller.stopPlayback()
-                controller.updatePollingEnabled(false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -89,16 +143,49 @@ class AnswerPlaybackService : Service() {
         super.onDestroy()
     }
 
+    private fun cachePendingIntents() {
+        openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        toggleIntent = PendingIntent.getForegroundService(
+            this,
+            1,
+            Intent(this, AnswerPlaybackService::class.java).setAction(ACTION_TOGGLE_PLAY_PAUSE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        nextIntent = PendingIntent.getForegroundService(
+            this,
+            2,
+            Intent(this, AnswerPlaybackService::class.java).setAction(ACTION_NEXT),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        replayIntent = PendingIntent.getForegroundService(
+            this,
+            3,
+            Intent(this, AnswerPlaybackService::class.java).setAction(ACTION_REPLAY),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        stopIntent = PendingIntent.getForegroundService(
+            this,
+            4,
+            Intent(this, AnswerPlaybackService::class.java).setAction(ACTION_STOP_SERVICE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun setupMediaSession() {
         val answersController = this@AnswerPlaybackService.controller
         mediaSession = MediaSession(this, "PestitAnswersMediaSession").apply {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
-                    answersController.togglePlayPause()
+                    answersController.resumeOrPlay()
                 }
 
                 override fun onPause() {
-                    answersController.togglePlayPause()
+                    answersController.pausePlayback()
                 }
 
                 override fun onSkipToNext() {
@@ -117,7 +204,7 @@ class AnswerPlaybackService : Service() {
         }
     }
 
-    private fun updateMediaSession(state: ClientUiState) {
+    private fun updateMediaPlaybackState(state: ClientUiState) {
         val playback = state.playbackState
         val sessionState = when (playback.status) {
             PlaybackStatus.PLAYING -> PlaybackState.STATE_PLAYING
@@ -135,17 +222,25 @@ class AnswerPlaybackService : Service() {
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or
             PlaybackState.ACTION_STOP
 
-        mediaSession.setPlaybackState(
-            PlaybackState.Builder()
-                .setActions(actions)
-                .setState(
-                    sessionState,
-                    playback.elapsedMs,
-                    state.settings.playbackSpeed
-                )
-                .build()
-        )
+        val effectiveSpeed = if (playback.status == PlaybackStatus.PLAYING) {
+            state.settings.playbackSpeed
+        } else {
+            0f
+        }
 
+        val builder = PlaybackState.Builder()
+            .setActions(actions)
+            .setState(sessionState, playback.elapsedMs, effectiveSpeed)
+
+        if (playback.status == PlaybackStatus.ERROR && !playback.errorMessage.isNullOrBlank()) {
+            builder.setErrorMessage(playback.errorMessage)
+        }
+
+        mediaSession.setPlaybackState(builder.build())
+    }
+
+    private fun updateMediaMetadata(state: ClientUiState) {
+        val playback = state.playbackState
         val active = playback.activeAnswer
         val route = listOfNotNull(state.resolvedGroupSlug, state.resolvedUserSlug).joinToString("/")
         val title = if (active != null) {
@@ -166,40 +261,15 @@ class AnswerPlaybackService : Service() {
     }
 
     private fun buildNotification(state: ClientUiState): Notification {
-        val openAppIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val toggleIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, AnswerPlaybackService::class.java).setAction(ACTION_TOGGLE_PLAY_PAUSE),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val nextIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, AnswerPlaybackService::class.java).setAction(ACTION_NEXT),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val replayIntent = PendingIntent.getService(
-            this,
-            3,
-            Intent(this, AnswerPlaybackService::class.java).setAction(ACTION_REPLAY),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val playback = state.playbackState
         val route = listOfNotNull(state.resolvedGroupSlug, state.resolvedUserSlug).joinToString("/")
         val speedLabel = String.format(Locale.US, "%.2fx", state.settings.playbackSpeed)
         val active = playback.activeAnswer
 
-        val contentTitle = when {
-            active != null -> "Q${active.displayLabel} ($speedLabel)"
-            else -> "$route • ${state.syncStatus.message}"
+        val contentTitle = if (active != null) {
+            "Q${active.displayLabel} ($speedLabel)"
+        } else {
+            "$route • ${state.syncStatus.message}"
         }
         val contentText = when (playback.status) {
             PlaybackStatus.BLOCKED_NO_HEADPHONES -> playback.errorMessage ?: "Connect headphones"
@@ -218,12 +288,14 @@ class AnswerPlaybackService : Service() {
             .setContentTitle(contentTitle)
             .setContentText(contentText)
             .setContentIntent(openAppIntent)
-            .setOngoing(true)
+            .setDeleteIntent(stopIntent)
+            .setOngoing(isPlaying || playback.status == PlaybackStatus.SYNTHESIZING)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .addAction(android.R.drawable.ic_media_previous, "Replay", replayIntent)
             .addAction(playPauseIcon, playPauseLabel, toggleIntent)
             .addAction(android.R.drawable.ic_media_next, "Next", nextIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
             .setStyle(
                 MediaStyle()
                     .setMediaSession(
@@ -247,9 +319,8 @@ class AnswerPlaybackService : Service() {
                     "cClient4Phone::TtsPlaybackWakeLock"
                 ).apply { setReferenceCounted(false) }
             }
-            if (wakeLock?.isHeld != true) {
-                wakeLock?.acquire(5 * 60 * 1000L)
-            }
+            // Refresh timeout per discrete state transition
+            wakeLock?.acquire(10 * 60 * 1000L)
         } else {
             releaseWakeLock()
         }
@@ -284,7 +355,13 @@ class AnswerPlaybackService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, AnswerPlaybackService::class.java)
-            context.startForegroundService(intent)
+            try {
+                context.startForegroundService(intent)
+            } catch (_: ForegroundServiceStartNotAllowedException) {
+                // App moved to background before FGS start completed; ignore safely.
+            } catch (_: IllegalStateException) {
+                // Background start restriction fallback.
+            }
         }
     }
 }

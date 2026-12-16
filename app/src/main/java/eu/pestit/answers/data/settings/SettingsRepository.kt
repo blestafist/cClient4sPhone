@@ -42,7 +42,21 @@ data class AppSettings(
     }
 }
 
-class SettingsRepository(private val context: Context) {
+interface SettingsStore {
+    val settings: Flow<AppSettings>
+    suspend fun updateBaseUrl(url: String)
+    suspend fun updateGroupNumber(group: Int)
+    suspend fun updateUserNumber(user: Int)
+    suspend fun updateMultiUserMode(mode: MultiUserMode)
+    suspend fun updatePlaybackSpeed(speed: Float)
+    suspend fun updateAutoSpeak(enabled: Boolean)
+    suspend fun updateHeadphonesOnly(enabled: Boolean)
+    suspend fun updatePollIntervalMs(intervalMs: Long)
+    suspend fun updatePollingEnabled(enabled: Boolean)
+    suspend fun updateTtsLanguageTag(tag: String)
+}
+
+class SettingsRepository(private val context: Context) : SettingsStore {
 
     private object Keys {
         val BASE_URL = stringPreferencesKey("base_url")
@@ -57,7 +71,7 @@ class SettingsRepository(private val context: Context) {
         val TTS_LANGUAGE_TAG = stringPreferencesKey("tts_language_tag")
     }
 
-    val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+    override val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         val modeName = prefs[Keys.MULTI_USER_MODE] ?: MultiUserMode.AUTO.name
         val mode = runCatching { MultiUserMode.valueOf(modeName) }.getOrDefault(MultiUserMode.AUTO)
         AppSettings(
@@ -76,44 +90,44 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
-    suspend fun updateBaseUrl(url: String) {
+    override suspend fun updateBaseUrl(url: String) {
         context.dataStore.edit { it[Keys.BASE_URL] = url.trim().ifEmpty { AppSettings.DEFAULT_BASE_URL } }
     }
 
-    suspend fun updateGroupNumber(group: Int) {
+    override suspend fun updateGroupNumber(group: Int) {
         context.dataStore.edit { it[Keys.GROUP_NUMBER] = group.coerceAtLeast(1) }
     }
 
-    suspend fun updateUserNumber(user: Int) {
+    override suspend fun updateUserNumber(user: Int) {
         context.dataStore.edit { it[Keys.USER_NUMBER] = user.coerceAtLeast(1) }
     }
 
-    suspend fun updateMultiUserMode(mode: MultiUserMode) {
+    override suspend fun updateMultiUserMode(mode: MultiUserMode) {
         context.dataStore.edit { it[Keys.MULTI_USER_MODE] = mode.name }
     }
 
-    suspend fun updatePlaybackSpeed(speed: Float) {
+    override suspend fun updatePlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(AppSettings.MIN_PLAYBACK_SPEED, AppSettings.MAX_PLAYBACK_SPEED)
         context.dataStore.edit { it[Keys.PLAYBACK_SPEED] = clamped }
     }
 
-    suspend fun updateAutoSpeak(enabled: Boolean) {
+    override suspend fun updateAutoSpeak(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_SPEAK] = enabled }
     }
 
-    suspend fun updateHeadphonesOnly(enabled: Boolean) {
+    override suspend fun updateHeadphonesOnly(enabled: Boolean) {
         context.dataStore.edit { it[Keys.HEADPHONES_ONLY] = enabled }
     }
 
-    suspend fun updatePollIntervalMs(intervalMs: Long) {
+    override suspend fun updatePollIntervalMs(intervalMs: Long) {
         context.dataStore.edit { it[Keys.POLL_INTERVAL_MS] = intervalMs.coerceIn(500L, 30_000L) }
     }
 
-    suspend fun updatePollingEnabled(enabled: Boolean) {
+    override suspend fun updatePollingEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.POLLING_ENABLED] = enabled }
     }
 
-    suspend fun updateTtsLanguageTag(tag: String) {
+    override suspend fun updateTtsLanguageTag(tag: String) {
         context.dataStore.edit { it[Keys.TTS_LANGUAGE_TAG] = tag.trim() }
     }
 }

@@ -13,55 +13,131 @@ import android.speech.tts.UtteranceProgressListener
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.UUID
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class TtsLanguageOption(
     val tag: String,
     val displayName: String
 )
 
-class TtsAudioEngine(private val context: Context) {
+interface SpeechAudioEngine {
+    fun initialize()
+    suspend fun availableLanguages(): List<TtsLanguageOption>
+    suspend fun synthesizeToRawPcm(text: String, languageTag: String): WavPcmData
+    suspend fun playPcm(
+        rawPcm: WavPcmData,
+        speed: Float,
+        preferredDevice: AudioDeviceInfo?,
+        onAudioFocusLost: (transientLoss: Boolean) -> Unit,
+        onProgress: (elapsedMs: Long, totalMs: Long) -> Unit
+    )
+    fun pause()
+    fun resume(preferredDevice: AudioDeviceInfo?)
+    fun stopPlayback()
+    fun updatePreferredDevice(preferredDevice: AudioDeviceInfo?)
+    fun shutdown()
+}
+
+class TtsAudioEngine(private val context: Context) : SpeechAudioEngine {
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val readyDeferred = CompletableDeferred<Boolean>()
-    private var tts: TextToSpeech? = null
+    private val initMutex = Mutex()
+    private val synthMutex = Mutex()
+    private val playbackMutex = Mutex()
 
-    @Volatile
-    private var activeTrack: AudioTrack? = null
+    private val ttsRef = AtomicReference<TextToSpeech?>(null)
+    private var readyDeferred = CompletableDeferred<Boolean>()
+    private val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
 
-    @Volatile
-    private var paused = false
+    private class PlaybackSession(
+        val track: AudioTrack,
+        val stopped: AtomicBoolean = AtomicBoolean(false),
+        val paused: AtomicBoolean = AtomicBoolean(false)
+    )
 
-    @Volatile
-    private var stopped = false
+    private val activeSession = AtomicReference<PlaybackSession?>(null)
 
-    fun initialize() {
-        if (tts != null) return
-        tts = TextToSpeech(context.applicationContext) { status ->
+    private val progressListener = object : UtteranceProgressListener() {
+        override fun onStart(utteranceId: String?) = Unit
+
+        override fun onDone(utteranceId: String?) {
+            utteranceId ?: return
+            pendingUtterances.remove(utteranceId)?.complete(Unit)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onError(utteranceId: String?) {
+            utteranceId ?: return
+            pendingUtterances.remove(utteranceId)
+                ?.completeExceptionally(IllegalStateException("TTS synthesis failed"))
+        }
+
+        override fun onError(utteranceId: String?, errorCode: Int) {
+            utteranceId ?: return
+            pendingUtterances.remove(utteranceId)
+                ?.completeExceptionally(IllegalStateException("TTS synthesis error code=$errorCode"))
+        }
+
+        override fun onStop(utteranceId: String?, interrupted: Boolean) {
+            utteranceId ?: return
+            pendingUtterances.remove(utteranceId)?.cancel(
+                CancellationException("TTS synthesis stopped (interrupted=$interrupted)")
+            )
+        }
+    }
+
+    override fun initialize() {
+        if (ttsRef.get() != null) return
+        val deferred = CompletableDeferred<Boolean>()
+        readyDeferred = deferred
+        lateinit var created: TextToSpeech
+        created = TextToSpeech(context.applicationContext) { status ->
             val ok = status == TextToSpeech.SUCCESS
             if (ok) {
-                tts?.setSpeechRate(1.0f)
-                tts?.setPitch(1.0f)
+                created.setSpeechRate(1.0f)
+                created.setPitch(1.0f)
+                created.setOnUtteranceProgressListener(progressListener)
+                ttsRef.set(created)
+            } else {
+                runCatching { created.shutdown() }
             }
-            if (!readyDeferred.isCompleted) {
-                readyDeferred.complete(ok)
+            if (!deferred.isCompleted) {
+                deferred.complete(ok)
             }
         }
     }
 
-    suspend fun awaitReady(): Boolean = readyDeferred.await()
+    private suspend fun ensureInitialized(): TextToSpeech {
+        initMutex.withLock {
+            if (ttsRef.get() == null) {
+                if (readyDeferred.isCompleted && !readyDeferred.await()) {
+                    // Previous init failed — retry once
+                    initialize()
+                } else if (!readyDeferred.isCompleted) {
+                    initialize()
+                }
+            }
+        }
+        val ok = readyDeferred.await()
+        return ttsRef.get()?.takeIf { ok }
+            ?: error("Android TTS engine failed to initialize")
+    }
 
-    suspend fun availableLanguages(): List<TtsLanguageOption> {
-        if (!awaitReady()) return emptyList()
-        val locales = tts?.availableLanguages ?: emptySet()
-        return locales
+    override suspend fun availableLanguages(): List<TtsLanguageOption> = withContext(Dispatchers.IO) {
+        val engine = runCatching { ensureInitialized() }.getOrNull() ?: return@withContext emptyList()
+        val locales = runCatching { engine.availableLanguages }.getOrNull() ?: return@withContext emptyList()
+        val defaultLang = Locale.getDefault().language
+        locales
             .map { locale ->
                 TtsLanguageOption(
                     tag = locale.toLanguageTag(),
@@ -69,214 +145,238 @@ class TtsAudioEngine(private val context: Context) {
                 )
             }
             .distinctBy { it.tag }
-            .sortedBy { it.displayName }
+            .sortedWith(
+                compareByDescending<TtsLanguageOption> {
+                    it.tag.startsWith(defaultLang, ignoreCase = true)
+                }.thenBy { it.displayName }
+            )
     }
 
-    fun applyLanguage(languageTag: String) {
-        val engine = tts ?: return
-        val locale = if (languageTag.isBlank()) {
+    private fun applyLanguage(engine: TextToSpeech, languageTag: String) {
+        val requested = if (languageTag.isBlank()) {
             Locale.getDefault()
         } else {
             Locale.forLanguageTag(languageTag)
         }
-        engine.language = locale
-    }
-
-    suspend fun synthesizeToRawPcm(
-        text: String,
-        languageTag: String
-    ): WavPcmData = withContext(Dispatchers.IO) {
-        val ready = awaitReady()
-        val engine = tts ?: error("TTS engine not initialized")
-        if (!ready) error("Android TTS engine failed to initialize")
-
-        applyLanguage(languageTag)
-
-        val outFile = File(context.cacheDir, "tts_${UUID.randomUUID()}.wav")
-        try {
-            val utteranceId = UUID.randomUUID().toString()
-            suspendCancellableCoroutine { cont ->
-                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) = Unit
-
-                    override fun onDone(id: String?) {
-                        if (id == utteranceId && cont.isActive) {
-                            cont.resume(Unit)
-                        }
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) {
-                        if (id == utteranceId && cont.isActive) {
-                            cont.resumeWithException(IllegalStateException("TTS synthesis failed"))
-                        }
-                    }
-
-                    override fun onError(id: String?, errorCode: Int) {
-                        if (id == utteranceId && cont.isActive) {
-                            cont.resumeWithException(
-                                IllegalStateException("TTS synthesis error code=$errorCode")
-                            )
-                        }
-                    }
-                })
-
-                val params = Bundle()
-                val result = engine.synthesizeToFile(text, params, outFile, utteranceId)
-                if (result != TextToSpeech.SUCCESS && cont.isActive) {
-                    cont.resumeWithException(IllegalStateException("synthesizeToFile returned $result"))
-                }
-
-                cont.invokeOnCancellation {
-                    engine.stop()
-                }
-            }
-
-            WavFile.read(outFile)
-        } finally {
-            runCatching { outFile.delete() }
+        val status = engine.setLanguage(requested)
+        if (status == TextToSpeech.LANG_MISSING_DATA || status == TextToSpeech.LANG_NOT_SUPPORTED) {
+            engine.setLanguage(Locale.US)
         }
     }
 
-    suspend fun playPcm(
+    override suspend fun synthesizeToRawPcm(
+        text: String,
+        languageTag: String
+    ): WavPcmData = synthMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val engine = ensureInitialized()
+            applyLanguage(engine, languageTag)
+
+            val outFile = File(context.cacheDir, "tts_${UUID.randomUUID()}.wav")
+            val utteranceId = UUID.randomUUID().toString()
+            val completion = CompletableDeferred<Unit>()
+            pendingUtterances[utteranceId] = completion
+
+            try {
+                val result = engine.synthesizeToFile(text, Bundle(), outFile, utteranceId)
+                if (result != TextToSpeech.SUCCESS) {
+                    pendingUtterances.remove(utteranceId)
+                    error("synthesizeToFile returned $result")
+                }
+                completion.await()
+                WavFile.read(outFile)
+            } catch (ce: CancellationException) {
+                pendingUtterances.remove(utteranceId)
+                runCatching { engine.stop() }
+                throw ce
+            } finally {
+                pendingUtterances.remove(utteranceId)
+                runCatching { outFile.delete() }
+            }
+        }
+    }
+
+    override suspend fun playPcm(
         rawPcm: WavPcmData,
         speed: Float,
         preferredDevice: AudioDeviceInfo?,
+        onAudioFocusLost: (transientLoss: Boolean) -> Unit,
         onProgress: (elapsedMs: Long, totalMs: Long) -> Unit
-    ) = withContext(Dispatchers.IO) {
-        stopped = false
-        paused = false
+    ) = playbackMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val stretchedSamples = SonicTimeStretcher.timeStretch(
+                inputSamples = rawPcm.samples,
+                sampleRate = rawPcm.sampleRate,
+                numChannels = rawPcm.numChannels,
+                speed = speed
+            )
 
-        val stretchedSamples = SonicTimeStretcher.timeStretch(
-            inputSamples = rawPcm.samples,
-            sampleRate = rawPcm.sampleRate,
-            numChannels = rawPcm.numChannels,
-            speed = speed
-        )
-
-        val channelMask = if (rawPcm.numChannels == 1) {
-            AudioFormat.CHANNEL_OUT_MONO
-        } else {
-            AudioFormat.CHANNEL_OUT_STEREO
-        }
-
-        val minBufBytes = AudioTrack.getMinBufferSize(
-            rawPcm.sampleRate,
-            channelMask,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4096)
-
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-
-        val audioFormat = AudioFormat.Builder()
-            .setSampleRate(rawPcm.sampleRate)
-            .setChannelMask(channelMask)
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .build()
-
-        val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            .setAudioAttributes(audioAttributes)
-            .setAcceptsDelayedFocusGain(false)
-            .build()
-
-        val focusResult = audioManager.requestAudioFocus(focusRequest)
-        if (focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            error("Audio focus denied")
-        }
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(audioAttributes)
-            .setAudioFormat(audioFormat)
-            .setBufferSizeInBytes(minBufBytes * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        activeTrack = track
-        if (preferredDevice != null) {
-            track.setPreferredDevice(preferredDevice)
-        }
-
-        val totalFrames = stretchedSamples.size / rawPcm.numChannels
-        val totalMs = (totalFrames * 1000L) / rawPcm.sampleRate.coerceAtLeast(1)
-        val chunkShorts = 1024 * rawPcm.numChannels
-        var offset = 0
-
-        try {
-            track.play()
-            while (isActive && !stopped && offset < stretchedSamples.size) {
-                if (paused) {
-                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        track.pause()
-                    }
-                    Thread.sleep(60)
-                    continue
-                } else if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    track.play()
-                }
-
-                val toWrite = minOf(chunkShorts, stretchedSamples.size - offset)
-                val written = track.write(stretchedSamples, offset, toWrite)
-                if (written < 0) {
-                    error("AudioTrack write failed: $written")
-                }
-                offset += written
-                val playedFrames = offset / rawPcm.numChannels
-                val elapsedMs = (playedFrames * 1000L) / rawPcm.sampleRate.coerceAtLeast(1)
-                onProgress(elapsedMs, totalMs)
+            val channelMask = if (rawPcm.numChannels == 1) {
+                AudioFormat.CHANNEL_OUT_MONO
+            } else {
+                AudioFormat.CHANNEL_OUT_STEREO
             }
 
-            if (!stopped && isActive) {
-                // Allow hardware buffer to drain cleanly
-                val remainingDrainMs = ((minBufBytes / (2L * rawPcm.numChannels)) * 1000L) /
-                    rawPcm.sampleRate.coerceAtLeast(1)
-                Thread.sleep(remainingDrainMs.coerceIn(40L, 250L))
-                onProgress(totalMs, totalMs)
+            val minBufBytes = AudioTrack.getMinBufferSize(
+                rawPcm.sampleRate,
+                channelMask,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBufBytes <= 0) {
+                error("Invalid AudioTrack minBufferSize: $minBufBytes")
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } finally {
-            activeTrack = null
-            runCatching {
-                track.pause()
-                track.flush()
+
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+
+            val audioFormat = AudioFormat.Builder()
+                .setSampleRate(rawPcm.sampleRate)
+                .setChannelMask(channelMask)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+
+            val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+                when (focusChange) {
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> onAudioFocusLost(true)
+                    AudioManager.AUDIOFOCUS_LOSS -> onAudioFocusLost(false)
+                }
+            }
+
+            val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(audioAttributes)
+                .setOnAudioFocusChangeListener(focusListener)
+                .setAcceptsDelayedFocusGain(false)
+                .build()
+
+            val focusResult = audioManager.requestAudioFocus(focusRequest)
+            if (focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                onAudioFocusLost(true)
+                return@withContext
+            }
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(audioAttributes)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(minBufBytes.coerceAtLeast(4096) * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
                 track.release()
+                audioManager.abandonAudioFocusRequest(focusRequest)
+                error("AudioTrack failed to initialize (state=${track.state})")
             }
-            audioManager.abandonAudioFocusRequest(focusRequest)
+
+            val session = PlaybackSession(track = track)
+            activeSession.set(session)
+            if (preferredDevice != null) {
+                track.setPreferredDevice(preferredDevice)
+            }
+
+            val totalFrames = stretchedSamples.size / rawPcm.numChannels
+            val totalMs = (totalFrames * 1000L) / rawPcm.sampleRate.coerceAtLeast(1)
+            val chunkShorts = 1024 * rawPcm.numChannels
+            var offset = 0
+            var lastProgressEmitMs = 0L
+
+            try {
+                track.play()
+                while (isActive && !session.stopped.get() && offset < stretchedSamples.size) {
+                    if (session.paused.get()) {
+                        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                            track.pause()
+                        }
+                        delay(60)
+                        continue
+                    } else if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        track.play()
+                    }
+
+                    val toWrite = minOf(chunkShorts, stretchedSamples.size - offset)
+                    val written = track.write(stretchedSamples, offset, toWrite)
+                    if (written < 0) {
+                        error("AudioTrack write failed: $written")
+                    }
+                    offset += written
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastProgressEmitMs >= 250L || offset >= stretchedSamples.size) {
+                        lastProgressEmitMs = now
+                        val playedFrames = offset / rawPcm.numChannels
+                        val elapsedMs = (playedFrames * 1000L) / rawPcm.sampleRate.coerceAtLeast(1)
+                        onProgress(elapsedMs, totalMs)
+                    }
+                }
+
+                // Wait accurately for hardware buffer drain via playbackHeadPosition
+                if (!session.stopped.get() && isActive) {
+                    val drainDeadline = System.currentTimeMillis() + 2000L
+                    while (isActive && !session.stopped.get() &&
+                        System.currentTimeMillis() < drainDeadline
+                    ) {
+                        if (session.paused.get()) {
+                            delay(60)
+                            continue
+                        }
+                        val headFrames = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                        if (headFrames >= totalFrames) {
+                            break
+                        }
+                        delay(25)
+                    }
+                    onProgress(totalMs, totalMs)
+                }
+            } finally {
+                activeSession.compareAndSet(session, null)
+                runCatching {
+                    track.pause()
+                    track.flush()
+                    track.release()
+                }
+                audioManager.abandonAudioFocusRequest(focusRequest)
+            }
         }
     }
 
-    fun pause() {
-        paused = true
-        runCatching { activeTrack?.pause() }
+    override fun pause() {
+        val session = activeSession.get() ?: return
+        session.paused.set(true)
+        runCatching { session.track.pause() }
     }
 
-    fun resume(preferredDevice: AudioDeviceInfo?) {
+    override fun resume(preferredDevice: AudioDeviceInfo?) {
+        val session = activeSession.get() ?: return
         if (preferredDevice != null) {
-            runCatching { activeTrack?.setPreferredDevice(preferredDevice) }
+            runCatching { session.track.setPreferredDevice(preferredDevice) }
         }
-        paused = false
-        runCatching { activeTrack?.play() }
+        session.paused.set(false)
+        runCatching { session.track.play() }
     }
 
-    fun stopPlayback() {
-        stopped = true
-        paused = false
+    override fun stopPlayback() {
+        val session = activeSession.get() ?: return
+        session.stopped.set(true)
+        session.paused.set(false)
         runCatching {
-            activeTrack?.pause()
-            activeTrack?.flush()
+            session.track.pause()
+            session.track.flush()
         }
     }
 
-    fun updatePreferredDevice(preferredDevice: AudioDeviceInfo?) {
-        runCatching { activeTrack?.setPreferredDevice(preferredDevice) }
+    override fun updatePreferredDevice(preferredDevice: AudioDeviceInfo?) {
+        val session = activeSession.get() ?: return
+        runCatching { session.track.setPreferredDevice(preferredDevice) }
     }
 
-    fun shutdown() {
+    override fun shutdown() {
         stopPlayback()
-        runCatching { tts?.shutdown() }
-        tts = null
+        pendingUtterances.values.forEach { it.cancel() }
+        pendingUtterances.clear()
+        ttsRef.getAndSet(null)?.let { engine ->
+            runCatching { engine.shutdown() }
+        }
     }
 }

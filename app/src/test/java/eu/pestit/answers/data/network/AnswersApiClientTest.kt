@@ -102,9 +102,37 @@ class AnswersApiClientTest {
 
         val second = client.fetchAnswers(url, success.etag)
         assertTrue(second is FetchAnswersResult.NotModified)
-        val recordedSecond = server.takeRequest()
-        assertEquals("/v1/u1", recordedSecond.path)
-        val recordedEtagReq = server.takeRequest()
-        assertEquals("\"seq-5\"", recordedEtagReq.getHeader("If-None-Match"))
+        val recordedFirstReq = server.takeRequest()
+        assertEquals("/v1/u1", recordedFirstReq.path)
+        val recordedSecondReq = server.takeRequest()
+        assertEquals("\"seq-5\"", recordedSecondReq.getHeader("If-None-Match"))
+    }
+
+    @Test
+    fun `parses 429 retry-after and 404 error envelope`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(429)
+                .addHeader("Retry-After", "4")
+                .setBody("""{"error":{"code":"RATE_LIMIT","message":"Slow down"}}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(404)
+                .setBody("""{"error":{"code":"USER_NOT_FOUND","message":"Missing u9"}}""")
+        )
+
+        val r429 = client.fetchAnswers(server.url("/v1/u1").toString())
+        assertTrue(r429 is FetchAnswersResult.Error)
+        val e429 = r429 as FetchAnswersResult.Error
+        assertEquals(429, e429.httpCode)
+        assertEquals(4000L, e429.retryAfterMs)
+        assertTrue(e429.message.contains("RATE_LIMIT"))
+
+        val r404 = client.fetchAnswers(server.url("/v1/u9").toString())
+        assertTrue(r404 is FetchAnswersResult.Error)
+        val e404 = r404 as FetchAnswersResult.Error
+        assertEquals(404, e404.httpCode)
+        assertTrue(e404.message.contains("USER_NOT_FOUND"))
     }
 }

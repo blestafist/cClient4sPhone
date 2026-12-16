@@ -32,7 +32,9 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
 
-        requestNotificationPermissionAndStartService()
+        if (savedInstanceState == null) {
+            requestNotificationPermissionAndStartService()
+        }
 
         val controller = (application as AnswersApplication).controller
 

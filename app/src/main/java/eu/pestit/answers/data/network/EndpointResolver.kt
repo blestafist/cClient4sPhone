@@ -3,17 +3,29 @@ package eu.pestit.answers.data.network
 import eu.pestit.answers.data.model.TestInfoResponse
 import eu.pestit.answers.data.settings.AppSettings
 import eu.pestit.answers.data.settings.MultiUserMode
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 object EndpointResolver {
 
     fun normalizeBaseUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim().trimEnd('/')
         if (trimmed.isEmpty()) return AppSettings.DEFAULT_BASE_URL
-        return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-            trimmed
-        } else {
-            "https://$trimmed"
+
+        val withScheme = when {
+            trimmed.startsWith("https://", ignoreCase = true) ->
+                "https://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) ->
+                "http://" + trimmed.substring(7)
+            else -> "https://$trimmed"
         }
+
+        val parsed = withScheme.toHttpUrlOrNull() ?: return AppSettings.DEFAULT_BASE_URL
+        return parsed.newBuilder()
+            .query(null)
+            .fragment(null)
+            .build()
+            .toString()
+            .trimEnd('/')
     }
 
     fun groupSlug(groupNumber: Int): String = "v${groupNumber.coerceAtLeast(1)}"
