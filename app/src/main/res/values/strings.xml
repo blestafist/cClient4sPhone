@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pestit Answers</string>
+    <string name="notification_channel_playback">Answer TTS &amp; Sync</string>
+    <string name="notification_channel_playback_desc">Keeps live answer sync and slowed headphone TTS running on OxygenOS/ColorOS</string>
+</resources>
